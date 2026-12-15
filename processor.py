@@ -51,6 +51,14 @@ class parosProcessor:
                 logging.info(f"Adding new sensor {sensor} to pointer file")
                 self.setPointer(sensor, file_hour, 0)
 
+        # Forget sensors that are no longer in the config. Their data files are kept.
+        pointers = self.getPointer()
+        removed = [sensor for sensor in pointers if sensor not in self.sensors]
+        if removed:
+            for sensor in removed:
+                logging.warning("Sensor %s is not in the sensor config, removing its pointer %s", sensor, pointers.pop(sensor))
+            self.__savePointers(pointers)
+
     def getPointer(self, sensor_id = None):
         if os.path.isfile(self.POINTER_PATH):
             # An empty or corrupt checkpoint must not silently reset the backlog.
@@ -76,18 +84,21 @@ class parosProcessor:
             cur_pointer = {}
 
         cur_pointer[sensor_id] = [hour, offset]
+        self.__savePointers(cur_pointer)
+        logging.debug("Updated pointer for %s to %s:%d", sensor_id, hour, offset)
+
+    def __savePointers(self, pointers):
         # Replace the whole file atomically, so a stopped writer cannot truncate it.
         path = pathlib.Path(self.POINTER_PATH)
         tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix='.pointer-', delete=False)
         try:
             with tmp:
-                pickle.dump(cur_pointer, tmp)
+                pickle.dump(pointers, tmp)
                 tmp.flush()
                 os.fsync(tmp.fileno())
             os.replace(tmp.name, path)
         finally:
             pathlib.Path(tmp.name).unlink(missing_ok=True)
-        logging.debug("Updated pointer for %s to %s:%d", sensor_id, hour, offset)
 
     @classmethod
     def read_batch(cls, cur_path, cur_offset, hostname):
