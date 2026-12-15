@@ -1,6 +1,5 @@
 """Authenticated control API for the services on one parosBox."""
 import hmac
-import json
 import os
 from pathlib import Path
 import pickle
@@ -13,6 +12,7 @@ from flask import Flask, request
 from waitress import serve
 
 from processor import pointer_snapshot
+from sensor_config import load_sensors
 
 
 ROOT = Path(__file__).resolve().parent
@@ -106,12 +106,12 @@ def create_app(hostname, sensor_ids, data_loc, token, revision=None):
 def main():
     load_dotenv(ROOT / ".env")
     hostname = socket.gethostname()
-    config = json.loads((ROOT / "sensor_configs" / f"{hostname}.json").read_text())
+    sensors = load_sensors()
     try:
         revision = command("git", "-C", str(ROOT), "rev-parse", "HEAD")
     except (OSError, subprocess.SubprocessError):
         revision = None
-    app = create_app(hostname, [s["sensor_id"] for s in config["sensors"]],
+    app = create_app(hostname, [s["sensor_id"] for s in sensors],
                      os.environ["PAROS_DATA_LOCATION"], os.getenv("PAROS_CONTROL_TOKEN"), revision)
     address = command("tailscale", "ip", "-4")
     if not address:

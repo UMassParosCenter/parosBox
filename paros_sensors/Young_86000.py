@@ -1,16 +1,37 @@
 import serial
 import os
-import influxdb_client
 import math
-from ParosSerialSensor import ParosSerialSensor
-from ParosSensor import ParosSensor
+if __package__:
+    from .ParosSensor import ParosSensor
+    from .ParosSerialSensor import ParosSerialSensor
+else:
+    from ParosSensor import ParosSensor
+    from ParosSerialSensor import ParosSerialSensor
 import pathlib
-from dotenv import load_dotenv
 import argparse
 import socket
 import logging
 
 class Young_86000(ParosSerialSensor):
+    BAUDRATE = 9600
+
+    @classmethod
+    def auto_detect(cls, line):
+        if not line.endswith('\r'):
+            return None
+        record = line.strip()
+        payload, _, checksum = record.partition('*')
+        parts = payload.split()
+        if len(parts) < 4 or parts[-1] != '00' or len(checksum) != 2:
+            return None
+        try:
+            if int(checksum, 16) != cls.__xor_checksum(record):
+                return None
+            if not all(math.isfinite(float(value)) for value in parts[1:3]):
+                return None
+        except ValueError:
+            return None
+        return parts[0]
 
     def __init__(self, box_id, sensor_id, data_loc, device_file):
         super().__init__(
@@ -18,7 +39,7 @@ class Young_86000(ParosSerialSensor):
             sensor_id,
             data_loc,
             device_file,
-            ser_baud = 9600,
+            ser_baud = self.BAUDRATE,
             ser_bytesize = serial.EIGHTBITS,
             ser_parity = serial.PARITY_NONE,
             ser_stopbits = serial.STOPBITS_ONE,
@@ -37,7 +58,8 @@ class Young_86000(ParosSerialSensor):
             logging.critical(f"Unable to find anemometer with id {sensor_id}")
             exit(1)
 
-    def __xor_checksum(self, string):
+    @staticmethod
+    def __xor_checksum(string):
         result = 0
 
         # Finding the index of the asterisk in the string
@@ -50,6 +72,7 @@ class Young_86000(ParosSerialSensor):
         return result
 
     def samplingLoop(self):
+        import influxdb_client
 
         # count failures
         fail_count = 0
@@ -108,6 +131,8 @@ class Young_86000(ParosSerialSensor):
                 exit(0)
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
     # load .env file
     file_path = pathlib.Path(__file__).parent.resolve()
     load_dotenv(f"{file_path}/../.env")

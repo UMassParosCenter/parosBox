@@ -6,10 +6,10 @@ import os
 import datetime
 import pickle
 import socket
-import json
 import logging
 from time import monotonic, sleep
 import tempfile
+from sensor_config import load_sensors
 
 class parosProcessor:
 
@@ -36,13 +36,7 @@ class parosProcessor:
         self.influx_write_api = self.influx_client.write_api(write_options=influxdb_client.client.write_api.SYNCHRONOUS, debug=True)
 
         # List of Sensors
-        self.sensors = []
-        with open(f'sensor_configs/{self.hostname}.json', 'r') as f:
-            # load this box's sensor json file and parse the sensor_id
-            sensors_json = json.load(f)['sensors']
-            for sensor in sensors_json:
-                self.sensors.append(sensor['sensor_id'])
-                logging.debug(f"Found sensor {sensor}")
+        self.sensors = [sensor["sensor_id"] for sensor in load_sensors()]
 
         #
         # Pointer File Creation

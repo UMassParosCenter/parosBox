@@ -1,6 +1,29 @@
-from ParosSensor import ParosSensor
+import datetime
+import math
 import serial
 import logging
+
+if __package__:
+    from .ParosSensor import ParosSensor
+else:
+    from ParosSensor import ParosSensor
+
+
+def detect_barometer(line, serial_number, columns):
+    """SN is common to both instruments; the P4 record distinguishes them."""
+    if not serial_number or not line.endswith('\n'):
+        return None
+    parts = line.strip().split(',')
+    if len(parts) != columns or parts[0] != '*0001V':
+        return None
+    try:
+        datetime.datetime.strptime(parts[1], '%m/%d/%y %H:%M:%S.%f')
+        if all(math.isfinite(float(value)) for value in parts[2:]):
+            return serial_number
+    except ValueError:
+        pass
+    return None
+
 
 class ParosSerialSensor(ParosSensor):
 
@@ -16,6 +39,8 @@ class ParosSerialSensor(ParosSensor):
         # Create Sensor Port
         self.sensorPort = serial.Serial()
         self.sensorPort.port = device_file
+        # Discovery and samplers take the same advisory lock on Linux.
+        self.sensorPort.exclusive = True
 
         # close port if open
         if self.sensorPort.isOpen():

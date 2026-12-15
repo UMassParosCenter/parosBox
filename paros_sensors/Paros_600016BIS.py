@@ -1,16 +1,23 @@
-from ParosSensor import ParosSensor
-from ParosSerialSensor import ParosSerialSensor
+if __package__:
+    from .ParosSensor import ParosSensor
+    from .ParosSerialSensor import ParosSerialSensor, detect_barometer
+else:
+    from ParosSensor import ParosSensor
+    from ParosSerialSensor import ParosSerialSensor, detect_barometer
 import serial
 import datetime
-import influxdb_client
 import argparse
 import os
-from dotenv import load_dotenv
 import socket
 import pathlib
 import logging
 
 class Paros_600016BIS(ParosSerialSensor):
+    BAUDRATE = 115200
+
+    @staticmethod
+    def auto_detect(line, serial_number):
+        return detect_barometer(line, serial_number, columns=3)
 
     def __init__(self, box_id, sensor_id, data_loc, device_file):
         # Supercontructor
@@ -19,7 +26,7 @@ class Paros_600016BIS(ParosSerialSensor):
             sensor_id,
             data_loc,
             device_file,
-            ser_baud = 115200,
+            ser_baud = self.BAUDRATE,
             ser_bytesize = serial.EIGHTBITS,
             ser_parity = serial.PARITY_NONE,
             ser_stopbits = serial.STOPBITS_ONE,
@@ -47,6 +54,7 @@ class Paros_600016BIS(ParosSerialSensor):
             exit(1)
 
     def samplingLoop(self):
+        import influxdb_client
 
         # Set barometer clocks at the start of sampling
         utcTimeStr = datetime.datetime.now(datetime.UTC).strftime('%m/%d/%y %H:%M:%S')
@@ -127,6 +135,8 @@ class Paros_600016BIS(ParosSerialSensor):
         return timeStr
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
     # Setup logging
     logging.basicConfig(level=logging.INFO)
 

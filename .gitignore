@@ -12,3 +12,6 @@ config
 
 # pointer file
 pointer.pickle
+
+# Per-box serial devices and sensor IDs
+/.sensors.json

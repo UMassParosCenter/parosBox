@@ -22,7 +22,14 @@ done
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 root=$PWD
-config="sensor_configs/$(hostname).json"
+# Discovery is a separate operator step. Validate the reviewed inventory
+# before package upgrades, firewall changes or service installation.
+if [[ ! -f .sensors.json ]]; then
+    echo "Missing .sensors.json. Run python3 detect_sensors.py and review the file before setup." >&2
+    exit 1
+fi
+rows=$(python3 sensor_config.py)
+
 # The service reads these from .env, not from the installer's shell.
 unset PAROS_CONTROL_TOKEN PAROS_CONTROL_PORT
 # shellcheck source=/dev/null
@@ -61,14 +68,12 @@ if (( firewall )); then
     tailscale status --json | jq -e '.BackendState == "Running"' >/dev/null
     sudo systemctl enable --now tailscaled.service
     sudo sed -i 's/^IPV6=no$/IPV6=yes/' /etc/default/ufw
+    # Rebuild both rule sets from scratch, including on an existing node.
+    sudo ufw --force reset
     sudo ufw default deny incoming
     sudo ufw default allow outgoing
-    # Put both rules before any older per-port exceptions, on IPv4 and IPv6.
-    # UFW skips duplicates rather than moving them when prepending.
-    sudo ufw delete deny in from any to any
-    sudo ufw prepend deny in from any to any
-    sudo ufw delete allow in on tailscale0
-    sudo ufw prepend allow in on tailscale0
+    sudo ufw default deny routed
+    sudo ufw allow in on tailscale0
     sudo ufw --force enable
     sudo systemctl enable ufw.service
 fi
@@ -83,14 +88,6 @@ if (( venv || control )); then
         python3 -m venv "$PAROS_VENV_LOCATION"
     fi
     "$PAROS_VENV_LOCATION/bin/python" -m pip install -r requirements.txt
-fi
-
-if (( sensors || control )); then
-    jq -e '.sensors | type == "array" and all(.[];
-        (.sensor_id | test("^[A-Za-z0-9][A-Za-z0-9_.-]*\\z")) and
-        (.driver | test("^[A-Za-z0-9_]+\\.py\\z")) and
-        (.args | type == "string" and (test("[\r\n]") | not)))' "$config" >/dev/null
-    mapfile -t rows < <(jq -c '.sensors[]' "$config")
 fi
 
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -127,14 +124,11 @@ EOF
 
 data_units=()
 if (( sensors )); then
-    for row in "${rows[@]}"; do
-        sensor_id=$(jq -r '.sensor_id' <<<"$row")
+    while IFS=$'\t' read -r sensor_id driver args; do
         unit="paros-sampler-$sensor_id.service"
-        driver=$(jq -r '.driver' <<<"$row")
-        args=$(jq -r '.args' <<<"$row")
         install_daemon "$unit" "paros_sensors/$driver $sensor_id $args"
         data_units+=("$unit")
-    done
+    done <<<"$rows"
 fi
 
 if (( processor )); then

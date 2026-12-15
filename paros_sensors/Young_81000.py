@@ -1,7 +1,10 @@
 import os
-import influxdb_client
-from ParosSerialSensor import ParosSerialSensor
-from ParosSensor import ParosSensor
+if __package__:
+    from .ParosSensor import ParosSensor
+    from .ParosSerialSensor import ParosSerialSensor
+else:
+    from ParosSensor import ParosSensor
+    from ParosSerialSensor import ParosSerialSensor
 import serial
 import argparse
 import socket
@@ -58,13 +61,23 @@ def parse_sample(line):
 
 
 class Young_81000(ParosSerialSensor):
+    BAUDRATE = 38400
+
+    @staticmethod
+    def auto_detect(line):
+        try:
+            parse_sample(line)
+        except ValueError:
+            return None
+        return 0  # CUSTOM 789AB and 789AB5 have no sensor ID.
+
     def __init__(self, box_id, sensor_id, data_loc, device_file):
         super().__init__(
             box_id,
             sensor_id,
             data_loc,
             device_file,
-            ser_baud=38400,
+            ser_baud=self.BAUDRATE,
             ser_bytesize=serial.EIGHTBITS,
             ser_parity=serial.PARITY_NONE,
             ser_stopbits=serial.STOPBITS_ONE,
@@ -75,6 +88,8 @@ class Young_81000(ParosSerialSensor):
         logging.info(f"Starting RM Young 81000 sampler for sensor id {sensor_id}")
 
     def samplingLoop(self):
+        import influxdb_client
+
         fail_count = 0
         synchronized = False
 

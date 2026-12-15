@@ -1,30 +1,57 @@
 import serial
 import os
-import influxdb_client
-from ParosSerialSensor import ParosSerialSensor
-from ParosSensor import ParosSensor
+import math
+if __package__:
+    from .ParosSensor import ParosSensor
+    from .ParosSerialSensor import ParosSerialSensor
+else:
+    from ParosSensor import ParosSensor
+    from ParosSerialSensor import ParosSerialSensor
 import pathlib
-from dotenv import load_dotenv
 import argparse
 import socket
-import RPi.GPIO as GPIO
 from time import sleep
 import logging
 
 class MPU9250(ParosSerialSensor):
+    BAUDRATE = 115200
+
+    @staticmethod
+    def auto_detect(line):
+        parts = line.strip().split(',')
+        if not line.endswith('\n') or len(parts) != 7 or not parts[0].isdigit():
+            return None
+        try:
+            if all(math.isfinite(float(value)) for value in parts[1:]):
+                return 0  # Firmware sends time, acceleration and gyro, but no ID.
+        except ValueError:
+            pass
+        return None
+
+    @staticmethod
+    def enable_imu_mode(mode_pin):
+        # Import only on hardware using an IMU, not during other probes.
+        import RPi.GPIO as GPIO
+        GPIO.setmode(GPIO.BOARD)
+        GPIO.setup(mode_pin, GPIO.OUT)
+        GPIO.output(mode_pin, GPIO.LOW)
+        return GPIO
+
+    @staticmethod
+    def reset_esp32(port):
+        port.setDTR(False)
+        sleep(0.1)
+        port.setDTR(True)
 
     def __init__(self, box_id, sensor_id, data_loc, device_file, modePin):
-        # Enable IMU mode on the ESP32
-        GPIO.setmode(GPIO.BOARD)
-        GPIO.setup(modePin, GPIO.OUT)
-        GPIO.output(modePin, GPIO.LOW)
+        self.gpio = self.enable_imu_mode(modePin)
 
         super().__init__(
             box_id,
             sensor_id,
             data_loc,
             device_file,
-            ser_baud = 115200,
+            ser_baud = self.BAUDRATE,
             ser_bytesize = serial.EIGHTBITS,
             ser_parity = serial.PARITY_NONE,
             ser_stopbits = serial.STOPBITS_ONE,
@@ -32,9 +59,7 @@ class MPU9250(ParosSerialSensor):
         )
 
         # Reset ESP32
-        super()._getSensorPort().setDTR(False)
-        sleep(0.1)
-        super()._getSensorPort().setDTR(True)
+        self.reset_esp32(self.sensorPort)
         
         # Let the ESP32 boot up (waits until it sees a sample)
         in_parts = []
@@ -54,6 +79,7 @@ class MPU9250(ParosSerialSensor):
         self.box_id = box_id
 
     def samplingLoop(self):
+        import influxdb_client
 
         # count failures
         fail_count = 0
@@ -91,10 +117,12 @@ class MPU9250(ParosSerialSensor):
 
             except KeyboardInterrupt:
                 logging.info("Stopping sampling")
-                GPIO.cleanup()
+                self.gpio.cleanup()
                 exit(0)
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
     # load .env file
     file_path = pathlib.Path(__file__).parent.resolve()
     load_dotenv(f"{file_path}/../.env")
