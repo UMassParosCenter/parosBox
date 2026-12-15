@@ -1,4 +1,5 @@
 """Offline regression tests: real InfluxDB serialization, mocked serial input."""
+from contextlib import closing
 import pathlib
 import sys
 import tempfile
@@ -42,6 +43,24 @@ class SonicTests(unittest.TestCase):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 parse_sample(line)
 
+    def test_unphysical_records_are_rejected(self):
+        for line in (
+            '343.20 20.10 -3.00 +4.00 -0.00\r',  # last five values of EXTENDED
+            '-1 36.9 0 343 20\r',
+            '5 360 0 343 20\r',
+            '5 36.9 -91 343 20\r',
+            '5 36.9 0 4 20\r',
+            '5 36.9 0 343 999\r',
+            '5 36.9 0 343 20 0 -41 0\r',
+            '5 36.9\r0 343 20\r',
+        ):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse_sample(line)
+
+    def test_metric_range_boundaries(self):
+        self.assertEqual(parse_sample('0 0 -90 300 -50\r')['sonic_temperature'], -50)
+        self.assertEqual(parse_sample('40 359.9 0 360 50 0 40 0\r')['v'], 40)
+
     def test_menu_text_and_polled_prefix_rejected(self):
         for line in ('COMMANDS (VERSION 7.0.01)\r', '789AB5\r', 'A ' + EXTENDED):
             with self.subTest(line=line), self.assertRaises(ValueError):
@@ -59,7 +78,7 @@ class SonicTests(unittest.TestCase):
             return [call.args[1].to_line_protocol() for call in writer.call_args_list]
 
     def test_rollout_and_rollback_have_no_stale_uvw(self):
-        points = self.run_stream([LEGACY, EXTENDED, LEGACY])
+        points = self.run_stream(['\r', LEGACY, EXTENDED, LEGACY])
         self.assertEqual(len(points), 3)
         for point in (points[0], points[2]):
             self.assertNotIn(',u=', point)
@@ -68,8 +87,27 @@ class SonicTests(unittest.TestCase):
         self.assertIn(',w=-0', points[1])
         self.assertIn('sonic_temperature=20.1', points[1])
 
+    def test_startup_waits_for_boundary_even_if_first_read_looks_valid(self):
+        # Starting midway through "15.00" can leave a plausible "5.00".
+        points = self.run_stream([LEGACY, '\n' + EXTENDED])
+        self.assertEqual(len(points), 1)
+        self.assertIn(',u=-3', points[0])
+
+    def test_timeout_does_not_turn_uvw_tail_into_legacy_sample(self):
+        points = self.run_stream(['\r', '5.00 36.9 0.0 ', '343.20 20.10 -3.00 +4.00 -0.00\r', EXTENDED])
+        self.assertEqual(len(points), 1)
+        self.assertIn(',u=-3', points[0])
+
+    def test_resync_discards_plausible_suffix_after_partial_or_undecodable_read(self):
+        for fragment in ('1', None):
+            with self.subTest(fragment=fragment):
+                points = self.run_stream(['\r', fragment, '', LEGACY, EXTENDED])
+                self.assertEqual(len(points), 1)
+                self.assertIn(',u=-3', points[0])
+
     def test_invalid_records_are_skipped_and_good_record_resets_failures(self):
-        self.assertEqual(len(self.run_stream([None] * 10 + [EXTENDED] + ['bad\r'] * 10 + [LEGACY])), 2)
+        records = ['\r'] + [''] * 10 + [EXTENDED] + ['bad\r'] * 10 + [LEGACY]
+        self.assertEqual(len(self.run_stream(records)), 2)
 
     def test_eleven_consecutive_failures_exit(self):
         sensor = Young_81000.__new__(Young_81000)
@@ -90,8 +128,7 @@ class SonicTests(unittest.TestCase):
 
     def test_real_local_file_contains_named_fields_and_metadata(self):
         import influxdb_client
-        with tempfile.TemporaryDirectory() as data:
-            sensor = ParosSensor('offline-test', 'sonic', data)
+        with tempfile.TemporaryDirectory() as data, closing(ParosSensor('offline-test', 'sonic', data)) as sensor:
             point = influxdb_client.Point('offline-test')
             for name, value in parse_sample(EXTENDED).items():
                 point.field(name, value)

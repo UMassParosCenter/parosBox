@@ -17,6 +17,19 @@ LEGACY_COLUMNS = (
 )
 UVW_COLUMNS = LEGACY_COLUMNS + ("u", "v", "w")
 
+# Model 81000 manual, sections 1 and 6.7, for m/s, degrees and Celsius.
+# Elevation can be reported to +/-90 even though accuracy is rated to +/-60.
+FIELD_RANGES = {
+    "speed_3d": (0, 40),
+    "azimuth": (0, 359.9),
+    "elevation": (-90, 90),
+    "speed_of_sound": (300, 360),
+    "sonic_temperature": (-50, 50),
+    "u": (-40, 40),
+    "v": (-40, 40),
+    "w": (-40, 40),
+}
+
 
 def parse_sample(line):
     """Parse a complete CR-terminated CUSTOM 789AB or 789AB5 record.
@@ -27,13 +40,21 @@ def parse_sample(line):
     """
     if not isinstance(line, str) or not line.endswith('\r'):
         raise ValueError("Incomplete sonic record")
-    parts = line.split()
+    # A CRLF stream leaves its LF at the start of the next read_until(CR).
+    payload = line[:-1].lstrip('\n')
+    if '\r' in payload or '\n' in payload:
+        raise ValueError("Multiple sonic records in one read")
+    parts = payload.split()
     if len(parts) not in (len(LEGACY_COLUMNS), len(UVW_COLUMNS)):
         raise ValueError("Expected 5 (789AB) or 8 (789AB5) values")
-    values = tuple(float(part) for part in parts)
-    if not all(math.isfinite(value) for value in values):
-        raise ValueError("Non-finite sonic value")
-    return dict(zip(UVW_COLUMNS, values))
+    fields = {}
+    for name, part in zip(UVW_COLUMNS, parts):
+        value = float(part)
+        low, high = FIELD_RANGES[name]
+        if not math.isfinite(value) or not low <= value <= high:
+            raise ValueError(f"{name} outside [{low}, {high}]: {value}")
+        fields[name] = value
+    return fields
 
 
 class Young_81000(ParosSerialSensor):
@@ -55,6 +76,7 @@ class Young_81000(ParosSerialSensor):
 
     def samplingLoop(self):
         fail_count = 0
+        synchronized = False
 
         while True:
             try:
@@ -62,10 +84,20 @@ class Young_81000(ParosSerialSensor):
                     logging.critical("Stopping due to too many data failures")
                     exit(1)
 
-                strIn = super().readSerial(b'\r')
+                line = super().readSerial(b'\r')
+
+                # The tail of an eight-field record can look like a five-field
+                # record. At startup or after a fragment, discard through one CR.
+                # An empty timeout consumed no bytes, so keep the current state.
+                if line and line.endswith('\r'):
+                    if not synchronized:
+                        synchronized = True
+                        continue
+                elif line != '':
+                    synchronized = False
 
                 try:
-                    fields = parse_sample(strIn)
+                    fields = parse_sample(line)
                 except ValueError as exc:
                     fail_count += 1
                     logging.warning("Invalid RM Young 81000 record (%s/11): %s", fail_count, exc)

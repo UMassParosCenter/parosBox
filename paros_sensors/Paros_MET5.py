@@ -100,20 +100,15 @@ class Paros_MET5(ParosSerialSensor):
                     self.stopSampling()
                     exit(1)
 
-                # Read line
+                # readline() can time out partway through a numeric field.
+                # Check for LF before stripping the LF or CRLF terminator.
                 strIn = super().readSerial()
-
-                # strIn is none if it was unable to decode
-                if strIn is None:
+                if not strIn or not strIn.endswith('\n'):
                     fail_count += 1
                     continue
 
-                # strip whitespace
-                strIn = strIn.strip()
+                in_parts = strIn.strip().split(",")
 
-                # split up line
-                in_parts = strIn.split(",")
-                
                 # Verify that this is actually a sample line
                 if in_parts[0] != "*0001V":
                     fail_count += 1
@@ -198,4 +193,4 @@ if __name__ == "__main__":
         os.getenv("PAROS_DATA_LOCATION"),
         args.device
     )
-    cur_sensor.samplingLoop()
+    cur_sensor.run()
