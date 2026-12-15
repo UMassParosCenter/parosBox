@@ -52,6 +52,8 @@ class ParosSerialSensor(ParosSensor):
         return None
 
     def readSerial(self, endline=''):
+        # A sensor can go quiet with a final sample still waiting for disk sync.
+        self._sync_if_due()
         if endline != '':
             cur_line = self.sensorPort.read_until(endline)
         else:

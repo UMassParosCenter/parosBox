@@ -157,4 +157,4 @@ if __name__ == "__main__":
         os.getenv("PAROS_DATA_LOCATION"),
         args.device
     )
-    cur_sensor.samplingLoop()
+    cur_sensor.run()

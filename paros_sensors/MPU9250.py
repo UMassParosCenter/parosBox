@@ -121,4 +121,4 @@ if __name__ == "__main__":
         args.device,
         args.mode_gpio_pin
     )
-    cur_sensor.samplingLoop()
+    cur_sensor.run()
