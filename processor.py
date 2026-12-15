@@ -1,3 +1,4 @@
+import argparse
 import influxdb_client
 import pathlib
 from dotenv import load_dotenv
@@ -7,8 +8,8 @@ import pickle
 import socket
 import json
 import logging
-from time import sleep
-import re
+from time import monotonic, sleep
+import tempfile
 
 class parosProcessor:
 
@@ -24,7 +25,6 @@ class parosProcessor:
         # Parameters
         self.data_loc = data_loc
         self.influx_bucket = influx_bucket
-        self.influx_fail = False
         self.hostname = socket.gethostname()
 
         # InfluxDB Objects
@@ -57,8 +57,8 @@ class parosProcessor:
                 self.setPointer(sensor, file_hour, 0)
 
     def getPointer(self, sensor_id = None):
-        if os.path.isfile(self.POINTER_PATH) and os.path.getsize(self.POINTER_PATH) > 0:
-            # Only try to open the file if it exists and its size is greather than 0
+        if os.path.isfile(self.POINTER_PATH):
+            # An empty or corrupt checkpoint must not silently reset the backlog.
             with open(self.POINTER_PATH, 'rb') as f:
                 # pickle files are opened in binary mode
                 cur_pointer = pickle.load(f)
@@ -81,45 +81,62 @@ class parosProcessor:
             cur_pointer = {}
 
         cur_pointer[sensor_id] = [hour, offset]
-        with open(self.POINTER_PATH, 'wb') as f:
-            # overwrite existing pickle file in binary mode
-            pickle.dump(cur_pointer, f)
-            logging.debug(f"Updated pointer file for sensor {sensor_id} with values hour={hour} and offset={offset}")
+        # Replace the whole file atomically, so a stopped writer cannot truncate it.
+        path = pathlib.Path(self.POINTER_PATH)
+        tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix='.pointer-', delete=False)
+        try:
+            with tmp:
+                pickle.dump(cur_pointer, tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            pathlib.Path(tmp.name).unlink(missing_ok=True)
+        logging.debug("Updated pointer for %s to %s:%d", sensor_id, hour, offset)
 
-    def __getLatestData(self, cur_path, cur_offset):
+    @classmethod
+    def read_batch(cls, cur_path, cur_offset, hostname):
+        """Return complete records and their end position in the original file."""
+        records = []
+        prefix = hostname.encode() + b','
         with open(cur_path, 'rb') as f:
-            # Open indicated data file and seek to pointer offset
-            # Storing the offset is much faster than reading the
-            # whole file every time
+            size = os.fstat(f.fileno()).st_size
+            if not 0 <= cur_offset <= size:
+                raise ValueError(f"{cur_path}: offset {cur_offset} outside file of {size} bytes")
             f.seek(cur_offset)
-
-            output_str = ""  # stored line protocols that are new
-            line_counter = 0  # stores the number of lines added
-
-            # Do not allow a single block of more than the number of lines
-            # specified in self.MAXIMUM_UPLOAD_SIZE
-            while line_counter <= self.MAXIMUM_UPLOAD_SIZE:
-                lp_str = f.readline().rstrip(b'\x00')
-                if not lp_str:
-                    # Arrived at the end of the file
+            while len(records) < cls.MAXIMUM_UPLOAD_SIZE:
+                # A run of NULs may directly precede a valid measurement, without
+                # an intervening newline. Consume only the NULs, in bounded chunks.
+                start = f.tell()
+                while (chunk := f.peek(1)).startswith(b'\x00'):
+                    f.read(len(chunk) - len(chunk.lstrip(b'\x00')))
+                pos = f.tell()
+                if pos != start:
+                    logging.warning("%s: NUL gap [%d, %d), %d bytes", cur_path, start, pos, pos - start)
+                line = f.readline(65536)
+                if not line:
                     break
-
-                # Validate lp_str and revert if needed
-                while not lp_str.startswith(self.hostname.encode()):
-                    # That's an issue! Go back one byte until the string is valid
-                    cur_offset -= 1
-                    f.seek(cur_offset)
-                    lp_str = f.readline()
-
-                output_str += lp_str.decode()  # append line to output
-                line_counter += 1  # incremement line counter
-                cur_offset += len(lp_str)  # update offset by the length of the line
-
-        return output_str,cur_offset,line_counter
+                if line in (b'\n', b'\r\n'):
+                    continue
+                try:
+                    if not line.endswith(b'\n'):
+                        raise ValueError("incomplete or oversized record")
+                    if not line.startswith(prefix) or b'\x00' in line:
+                        raise ValueError("unexpected measurement prefix or embedded NUL")
+                    records.append(line.decode('utf-8'))
+                except ValueError as exc:
+                    # Send any preceding complete records first. On the next pass
+                    # hold this sensor at the damaged record, not the next hour.
+                    if records:
+                        break
+                    raise ValueError(f"{cur_path} byte {pos}: {exc}; prefix={line[:60]!r}") from exc
+                cur_offset = f.tell()
+        return ''.join(records), cur_offset, len(records)
 
     def __processSensor(self, sensor):
         cur_sensor_dir = os.path.join(self.data_loc, sensor)  # Find the sensor data path in the filesystem
         cur_file,cur_offset = self.getPointer(sensor)  # Get the state of the current pointer for this sensor
+        start_offset = cur_offset
         cur_path = os.path.join(cur_sensor_dir, cur_file)  # Get full path of the current data file
 
         # this stored the output line-protocol for the given sensors during this loop
@@ -128,33 +145,25 @@ class parosProcessor:
 
         num_lines = 0  # initialize num_lines var for later
 
-        if os.path.isfile(cur_path):
-            # This is where the data is actually pulled from the file, only if the file exists
-            output_lp,cur_offset,num_lines = self.__getLatestData(cur_path, cur_offset)
+        try:
+            output_lp,cur_offset,num_lines = self.read_batch(cur_path, cur_offset, self.hostname)
+        except FileNotFoundError:
+            # Empty hours are normal, but a missing partially uploaded file isn't.
+            if cur_offset or not os.path.isdir(cur_sensor_dir):
+                raise
 
         if output_lp:
-            # There is new line protocol to send to InfluxDB
             try:
-                # Send 'em off!
                 self.influx_write_api.write(
                     bucket = self.influx_bucket,
                     record = output_lp
                 )
-
-                if self.influx_fail:
-                    logging.info("Conenction to InfluxDB restored")
-                    self.influx_fail = False
-
-                logging.debug(f"Uploaded {num_lines} of line-protocol for sensor {sensor}")
-
-                # Update the pointer ONLY after successfully sending to InfluxDB
-                self.setPointer(sensor, cur_file, cur_offset)
             except Exception as e:
-                if not self.influx_fail:
-                    logging.error(f"Connection to InfluxDB Lost: {e}")
-                    self.influx_fail = True
-
-                pass
+                raise RuntimeError(f"InfluxDB rejected or failed to accept {cur_path} "
+                                   f"bytes [{start_offset}, {cur_offset}): {e}") from e
+            # Only commit the raw byte offset after the synchronous write succeeds.
+            self.setPointer(sensor, cur_file, cur_offset)
+            logging.debug("Uploaded %d records from %s through byte %d", num_lines, cur_path, cur_offset)
         else:
             # Nothing new to send
             # This will execute if the program is running too fast (not an issue)
@@ -171,6 +180,8 @@ class parosProcessor:
                 cur_offset = 0
 
                 self.setPointer(sensor, cur_file, cur_offset)
+                if start_offset:
+                    logging.info("Sensor %s: reached end of %s, moving to %s UTC", sensor, cur_path, cur_file)
 
         # Returns the number of lines uploaded to influxdb
         return num_lines
@@ -182,6 +193,7 @@ class parosProcessor:
 
     def processorLoop(self):
         # Main loop
+        retry_after = {}
         while True:
             try:
                 # Record system time when starting an iteration
@@ -190,7 +202,14 @@ class parosProcessor:
 
                 # loop through each sensor and poll files
                 for sensor in self.sensors:
-                    cur_num_lines = self.__processSensor(sensor)
+                    if monotonic() < retry_after.get(sensor, 0):
+                        continue
+                    try:
+                        cur_num_lines = self.__processSensor(sensor)
+                    except Exception as exc:
+                        logging.error("Sensor %s: %s. Retrying in 15s.", sensor, exc)
+                        retry_after[sensor] = monotonic() + 15
+                        continue
 
                     # if this is a maximum, update
                     if cur_num_lines > max_num_lines:
@@ -210,6 +229,27 @@ class parosProcessor:
                 logging.info("Stopping processor from key interrupt")
                 exit(0)
 
+def inspect_pointers(data_loc):
+    # Do not instantiate parosProcessor: its constructor initializes new pointers.
+    with open(parosProcessor.POINTER_PATH, 'rb') as f:
+        pointers = pickle.load(f)
+    failed = False
+    for sensor, (hour, offset) in pointers.items():
+        path = pathlib.Path(data_loc) / sensor / hour
+        try:
+            data, end, count = parosProcessor.read_batch(path, offset, socket.gethostname())
+        except (ValueError, OSError) as exc:
+            logging.error("%s: %s", sensor, exc)
+            failed = True
+            continue
+        if count:
+            logging.info("%s: %d complete lines, next batch bytes [%d, %d), first=%r",
+                         path, count, offset, end, data.partition('\n')[0][:120])
+        else:
+            logging.info("%s: no records before EOF from byte %d", path, offset)
+    if failed:
+        raise SystemExit(1)
+
 def main():
     # Setup logging
     logging.basicConfig(level=logging.INFO)
@@ -217,6 +257,12 @@ def main():
     # Read .env file
     file_path = pathlib.Path(__file__).parent.resolve()
     load_dotenv(f"{file_path}/.env")
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--inspect', action='store_true',
+                        help='Preview the next batch per sensor without writing to InfluxDB or changing pointers.')
+    if parser.parse_args().inspect:
+        inspect_pointers(os.environ["PAROS_DATA_LOCATION"])
+        return
 
     # Defined required env variables
     required_envs = [
