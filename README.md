@@ -77,7 +77,9 @@ Once any old system-wide Paros units have been removed manually, run this as the
 
 Add `--packages --firewall` if the box also needs Node Exporter and UFW. Use the local console or a Tailscale connection when applying the firewall.
 
-The user services use the existing working directory, hourly files and `pointer.pickle`. After changing the inventory, rerun `./setup.sh --sensors --processor --control` and restart the processor and any already-running samplers whose arguments changed. Disable removed samplers with `systemctl --user disable --now paros-sampler-<id>.service`. On startup the processor removes the upload checkpoints of sensors that are no longer in the inventory, logging each one. Their data files are kept, but anything not yet uploaded stays local.
+The user services use the existing working directory, hourly files and `pointer.pickle`. After changing the inventory, rerun `./setup.sh --sensors --processor --control` and restart the processor and any already-running samplers whose arguments changed. Disable removed samplers with `systemctl --user disable --now paros-sampler-<id>.service`. The processor finishes uploading a removed sensor's remaining files, then drops its checkpoint. If one of those files contains data that can't be uploaded, the processor logs it, keeps the file and moves on to the next.
+
+The processor deletes each hourly data file 24 hours after it finishes uploading. It tracks finished files in `uploaded.db`, so it never deletes files that were uploaded before this feature existed, were only partly uploaded, or changed size after uploading.
 
 - `--packages` refreshes APT and runs `apt-get dist-upgrade` for all eligible system packages, keeping locally modified configuration files. It then installs the required packages and enables Prometheus Node Exporter. Scrape `http://<tailscale-ip>:9100/metrics` from the tailnet. Reboot manually to load a new kernel.
 - `--firewall` (included in `--new`) **resets UFW on every run**, removing all custom rules. It allows incoming traffic on `tailscale0`, denies other incoming connections (including LAN SSH) and routed traffic by default, and allows outgoing traffic.

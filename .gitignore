@@ -13,5 +13,8 @@ config
 # pointer file
 pointer.pickle
 
+# uploaded files waiting to be deleted
+uploaded.db*
+
 # Per-box serial devices and sensor IDs
 /.sensors.json
