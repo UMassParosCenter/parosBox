@@ -16,6 +16,7 @@ class parosProcessor:
     POINTER_PATH = 'pointer.pickle'
     MAXIMUM_UPLOAD_SIZE = 600  # Maximum # of lines/datapoints for each upload
     LOOP_PERIOD = 1  # Loop timing control period
+    MAX_RECORD_BYTES = 65536  # Longest line accepted as a single record
 
     def __init__(self, data_loc, influx_host, influx_org, influx_bucket, influx_token):
         #
@@ -107,14 +108,19 @@ class parosProcessor:
                 pos = f.tell()
                 if pos != start:
                     logging.warning("%s: NUL gap [%d, %d), %d bytes", cur_path, start, pos, pos - start)
-                line = f.readline(65536)
+                line = f.readline(cls.MAX_RECORD_BYTES)
                 if not line:
                     break
                 if line in (b'\n', b'\r\n'):
                     continue
+                if not line.endswith(b'\n') and len(line) < cls.MAX_RECORD_BYTES:
+                    # EOF mid-record. In the current hour the writer may still be
+                    # appending it. In a past hour it was cut off (e.g. power loss)
+                    # and can never complete; the caller drops it when changing hours.
+                    break
                 try:
                     if not line.endswith(b'\n'):
-                        raise ValueError("incomplete or oversized record")
+                        raise ValueError("oversized record")
                     if not line.startswith(prefix) or b'\x00' in line:
                         raise ValueError("unexpected measurement prefix or embedded NUL")
                     records.append(line.decode('utf-8'))
@@ -169,6 +175,13 @@ class parosProcessor:
             if self.__getHourOnlyUTCNow() > cur_pointer_time:
                 # Verify that the sensors aren't time traveling before
                 # switching to the new file
+                try:
+                    unread = os.path.getsize(cur_path) - cur_offset
+                except FileNotFoundError:
+                    unread = 0
+                if unread > 0:
+                    logging.warning("Sensor %s: dropping incomplete final record in %s, bytes [%d, %d)",
+                                    sensor, cur_path, cur_offset, cur_offset + unread)
                 cur_pointer_time += datetime.timedelta(hours=1)
                 cur_file = cur_pointer_time.strftime('%Y-%m-%d-%H')
                 cur_offset = 0
@@ -265,6 +278,8 @@ def inspect_pointers(data_loc):
         if info["complete_lines"]:
             logging.info("%s: %d complete lines, next batch bytes [%d, %d), first=%r",
                          path, info["complete_lines"], info["offset"], info["next_offset"], info["first"])
+        elif info["remaining_bytes"]:
+            logging.info("%s: incomplete final record, %d bytes from byte %d", path, info["remaining_bytes"], info["offset"])
         else:
             logging.info("%s: no records before EOF from byte %d", path, info["offset"])
     if failed:
