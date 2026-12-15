@@ -3,3 +3,5 @@ persistqueue
 influxdb-client
 python-dotenv
 RPi.GPIO
+Flask>=3.0
+waitress>=3.0.2

@@ -1,11 +1,11 @@
 # parosBox
 
-Code deployed on paros raspbery PIs
+Sensor logging, uploads and remote control for Paros Raspberry Pis.
 
 ## Deployment Instructions
 
 1. Create an SD card with Raspberry PI Imager loaded with the OS "Raspberry PI OS Lite (64 Bit)" with these options:
-   1. `Set hostname` to name of box (this MUST be set to whatever the config name is in [this repo](https://github.com/UMassCASA/parosConfigs))
+    1. Set the hostname to the box name. It must match `sensor_configs/<hostname>.json`.
    2. `Enable SSH`, use password authentication
    3. `Set Username and Password` to `pi` for the User, and (redacted) for the password
    4. `Configure wireless lan` - set this to the credentials for your phone's wireless hotspot. Also set the wireless country. This way you'll be able to make use of your hotspot during setup.
@@ -15,11 +15,71 @@ Code deployed on paros raspbery PIs
 3. After 1-2 mins you should be able to `ssh pi@<hostname>.local` with the password set in 1.(3)
 4. For the next few steps the PI needs internet access. Since the ethernet port is full, use your phone's hotspot which you set the credentials for in 1.(4). Keep in mind that you can also change these credentials by running the `sudo raspi-setup` command in the SSH window after the fact.
 5. Once you have internet access, run `sudo apt update` and `sudo apt install git`
-6. Ensure that you are in your home directory (`cd ~`) and run `git clone https://github.com/UmassCASA/parosBox.git parosBox`.
-7. Create your environment (this is custom to each deployment)
+6. Install and connect [Tailscale](https://tailscale.com/download/linux) manually. Confirm `tailscale status` works. Use the Pi's Tailscale address or the local console for the rest of setup; setup blocks new inbound LAN connections.
+7. From your home directory, run `git clone https://github.com/UMassParosCenter/parosBox.git parosBox`.
+8. Create your environment (this is custom to each deployment)
     1. `cd parosBox` to chdir into that directory
     2. `cp .env.example .env` and then run `nano .env` (or any text editor you want)
-    3. Fill in any blank values. Defaults are usually correct except `PAROS_INFLUXDB_TOKEN` (InfluxDB token with write access to parosbox data store), `PAROS_FRP_TOKEN` which is the common frps token from `mgh4.casa.umass.edu`, and `PAROS_FRP_OFFSET`, which must be unique for each box.
-    4. Create your sensor config JSON: `cd sensor_configs` and create a new JSON there with the sensors in the current box. Feel free to copy one that already exists to see what it should look like. Each sensor has a driver, device ID (usually serial number of the sensor), and device path, which should be `/dev/serial/by-id/<something>`. Use this path instead of something like `/dev/ttyS0` because the `S0` number might change between reboots.
-9. Run the setup script. `sudo ./setup.sh --new`
-10. Reboot the raspberry PI. On reboot, you should be able to access the SSH connection via the `mgh4` server. If that is true, disconnect your ethernet cable and connect the permanent internet source to the ethernet port, and turn off your phone's hotspot.
+    3. Set `PAROS_INFLUXDB_TOKEN` and verify the InfluxDB and data directory settings. The control token is generated automatically.
+    4. Create `sensor_configs/<hostname>.json` using `sensor_configs/paros2.json` as an example. Use string sensor IDs and stable `/dev/serial/by-id/` device paths.
+9. From the repository root, run `./setup.sh --new` as `pi`. The script calls `sudo` where needed.
+10. Copy the **Control URL** and **Token** printed by setup into the central server's settings for this box.
+
+### Existing boxes
+
+Once any old system-wide Paros units have been removed manually, run this from the existing checkout as the account that owns the data (normally `pi`):
+
+```sh
+./setup.sh --sensors --processor --control
+```
+
+Add `--packages --firewall` if the box also needs Node Exporter and UFW. Use the local console or a Tailscale connection when applying the firewall.
+
+The user services use the existing working directory, hourly files and `pointer.pickle`. Use `./setup.sh --sensors --control` after changing the sensor list.
+
+- `--packages` installs and enables Prometheus Node Exporter. Scrape `http://<tailscale-ip>:9100/metrics` from the tailnet.
+- `--firewall` enables UFW, allows incoming traffic on `tailscale0`, denies other incoming connections (including LAN SSH), and allows outgoing traffic. These rules take precedence over existing UFW port exceptions.
+- `--control` installs dependencies, enables and starts `paros-control.service`, and prints the URL and token. Setup stores the token in `.env` (mode `0600`) and reuses it on subsequent runs. To rotate it, remove the `PAROS_CONTROL_TOKEN` line, rerun `./setup.sh --control`, and replace the token on the central server.
+
+### Managing services
+
+The samplers, processor and control API are systemd **user services** under `~/.config/systemd/user/`. Setup enables lingering so they start at boot and keep running after logout. They run with `NoNewPrivileges=yes`. Normal operation, status queries and restarts use no `sudo`.
+
+```sh
+systemctl --user list-units 'paros-*.service' --all
+systemctl --user restart paros-sampler-C2.service
+systemctl --user restart paros-processor.service
+journalctl --user -u paros-control.service
+```
+
+The account needs write access to the checkout and data directory, serial device access (normally `dialout`), and GPIO access (`gpio`) for the MPU9250. Check with `id -nG`. If you change group membership, reboot so the lingering user manager picks up the new groups.
+
+Tailscale, UFW and the packaged Node Exporter stay system services. The API reads Node Exporter's status without elevated privileges. If Tailscale is still starting at boot, systemd retries the control service every 10 seconds until the address is available.
+
+### Control API
+
+The API listens on the Pi's Tailscale IPv4 address, port `8080` by default (`PAROS_CONTROL_PORT`). Every request requires `Authorization: Bearer <token>`. Use the printed values as `BOX_URL` and `BOX_TOKEN` on the central server:
+
+```sh
+curl -H "Authorization: Bearer $BOX_TOKEN" "$BOX_URL/status"
+curl -H "Authorization: Bearer $BOX_TOKEN" "$BOX_URL/samplers/C2/status"
+curl -X POST -H "Authorization: Bearer $BOX_TOKEN" "$BOX_URL/samplers/C2/restart"
+curl -H "Authorization: Bearer $BOX_TOKEN" "$BOX_URL/processor/status"
+```
+
+| Method | Sampler | Processor |
+|---|---|---|
+| `GET` | `/samplers/{sensor_id}/status` | `/processor/status` |
+| `POST` | `/samplers/{sensor_id}/start` | `/processor/start` |
+| `POST` | `/samplers/{sensor_id}/stop` | `/processor/stop` |
+| `POST` | `/samplers/{sensor_id}/restart` | `/processor/restart` |
+
+`GET /status` returns the hostname, Git revision at control startup (if available), and `services` keyed by systemd unit name. Check `LoadState`, `ActiveState`, `SubState`, `Result` and `NRestarts` for each sampler, the processor, control and Node Exporter.
+
+Individual status requests use the same JSON format with just the requested unit in `services`. Sampler status includes only that sensor's checkpoint. Processor status includes all configured sensors' checkpoints.
+
+`pointers` is a read-only preview of the next upload for each configured sensor, shared with `python processor.py --inspect`. Each entry includes the UTC `hour`, raw byte `offset`, `file_size`, `remaining_bytes` in that hour, `next_offset`, `complete_lines` (up to 600), `skipped_bytes` and a `first` record preview. A sensor's `error` or a top-level `pointer_error` identifies missing or unreadable data. Inspecting status does not upload or advance the checkpoint.
+
+POST requests take no body and return the unit and action result, e.g. `{"unit":"paros-sampler-C2.service","status":"stopped"}`. Stopping a sampler pauses collection for that sensor. Stopping the processor pauses uploads while samplers continue logging locally. A stop does not disable startup at boot. Use `start` or `restart` to resume before then.
+
+Missing or invalid credentials return `401`, unknown samplers return `404`, an incorrect HTTP method returns `405`, and a failed systemd command returns `503`.

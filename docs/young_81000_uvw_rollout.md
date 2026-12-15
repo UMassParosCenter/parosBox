@@ -46,14 +46,15 @@ especially sections 1, 6.7 and 6.9.
    and `Young_81000.py`. The driver calls the shared `run()` method for shutdown
    and disk sync. Copying it alone onto an older checkout can prevent startup.
 3. From the repository root, run the offline tests with the service's Python
-   environment (Python 3.11+, pyserial, influxdb-client and python-dotenv):
+   environment (Python 3.11+ with the dependencies from `requirements.txt`):
 
    ```sh
    python -m unittest discover -s tests -v
    ```
 
-4. Restart the affected `paros-sampler-<sensor_id>.service` and verify the
-   existing output first. Check the journal for validation errors or restarts.
+4. Run `systemctl --user restart paros-sampler-<sensor_id>.service` with the
+   actual sensor ID. Verify the existing output first. Check the user journal
+   for validation errors or restarts.
 5. To enable UVW, stop that sampler before opening the serial port. Instrument
    setup pauses measurements. Save the old CUSTOM string, change it to `789AB5`,
    and verify the report, units and rate. Exit to streaming mode, close the

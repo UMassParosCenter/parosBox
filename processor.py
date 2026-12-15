@@ -229,24 +229,50 @@ class parosProcessor:
                 logging.info("Stopping processor from key interrupt")
                 exit(0)
 
-def inspect_pointers(data_loc):
-    # Do not instantiate parosProcessor: its constructor initializes new pointers.
-    with open(parosProcessor.POINTER_PATH, 'rb') as f:
+def pointer_snapshot(data_loc, hostname, sensor_ids=None, pointer_path=None):
+    """Read one checkpoint for the CLI and control API without creating a processor."""
+    with open(pointer_path or parosProcessor.POINTER_PATH, 'rb') as f:
         pointers = pickle.load(f)
-    failed = False
-    for sensor, (hour, offset) in pointers.items():
-        path = pathlib.Path(data_loc) / sensor / hour
+    if not isinstance(pointers, dict):
+        raise ValueError("Invalid pointer file")
+
+    snapshot = {}
+    for sensor in pointers if sensor_ids is None else sensor_ids:
+        info = snapshot[sensor] = {}
+        if sensor not in pointers:
+            info["error"] = "No checkpoint for this sensor"
+            continue
         try:
-            data, end, count = parosProcessor.read_batch(path, offset, socket.gethostname())
-        except (ValueError, OSError) as exc:
-            logging.error("%s: %s", sensor, exc)
+            hour, offset = pointers[sensor]
+            datetime.datetime.strptime(hour, '%Y-%m-%d-%H')
+            if type(offset) is not int or offset < 0:
+                raise ValueError("Invalid checkpoint offset")
+            info.update(hour=hour, offset=offset)
+            path = pathlib.Path(data_loc) / sensor / hour
+            size = path.stat().st_size
+            info.update(file_size=size, remaining_bytes=max(0, size - offset))
+            data, end, count = parosProcessor.read_batch(path, offset, hostname)
+            info.update(next_offset=end, complete_lines=count,
+                        first=data.partition('\n')[0][:120] if count else None,
+                        skipped_bytes=end - offset - len(data.encode('utf-8')))
+        except (TypeError, ValueError, OSError) as exc:
+            info["error"] = str(exc)
+    return snapshot
+
+
+def inspect_pointers(data_loc):
+    failed = False
+    for sensor, info in pointer_snapshot(data_loc, socket.gethostname()).items():
+        if "error" in info:
+            logging.error("%s: %s", sensor, info["error"])
             failed = True
             continue
-        if count:
+        path = pathlib.Path(data_loc) / sensor / info["hour"]
+        if info["complete_lines"]:
             logging.info("%s: %d complete lines, next batch bytes [%d, %d), first=%r",
-                         path, count, offset, end, data.partition('\n')[0][:120])
+                         path, info["complete_lines"], info["offset"], info["next_offset"], info["first"])
         else:
-            logging.info("%s: no records before EOF from byte %d", path, offset)
+            logging.info("%s: no records before EOF from byte %d", path, info["offset"])
     if failed:
         raise SystemExit(1)
 
