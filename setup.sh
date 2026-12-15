@@ -44,7 +44,12 @@ if (( firewall || control )); then
 fi
 
 if (( packages || firewall )); then
-    sudo apt-get update
+    sudo apt-get -o APT::Update::Error-Mode=any update
+    if (( packages )); then
+        # Include kernel and dependency changes while keeping local config files.
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get -y \
+            -o Dpkg::Options::=--force-confold dist-upgrade
+    fi
     sudo apt-get install -y ufw jq
 fi
 if (( packages )); then

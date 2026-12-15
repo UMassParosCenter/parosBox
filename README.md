@@ -22,7 +22,7 @@ Sensor logging, uploads and remote control for Paros Raspberry Pis.
     2. `cp .env.example .env` and then run `nano .env` (or any text editor you want)
     3. Set `PAROS_INFLUXDB_TOKEN` and verify the InfluxDB and data directory settings. The control token is generated automatically.
     4. Create `sensor_configs/<hostname>.json` using `sensor_configs/paros2.json` as an example. Use string sensor IDs and stable `/dev/serial/by-id/` device paths.
-9. From the repository root, run `./setup.sh --new` as `pi`. The script calls `sudo` where needed.
+9. From the repository root, run `./setup.sh --new` as `pi`. This includes a full system package upgrade and calls `sudo` where needed.
 10. Copy the **Control URL** and **Token** printed by setup into the central server's settings for this box.
 
 ### Existing boxes
@@ -37,7 +37,7 @@ Add `--packages --firewall` if the box also needs Node Exporter and UFW. Use the
 
 The user services use the existing working directory, hourly files and `pointer.pickle`. Use `./setup.sh --sensors --control` after changing the sensor list.
 
-- `--packages` installs and enables Prometheus Node Exporter. Scrape `http://<tailscale-ip>:9100/metrics` from the tailnet.
+- `--packages` refreshes APT and runs `apt-get dist-upgrade` for all eligible system packages, keeping locally modified configuration files. It then installs the required packages and enables Prometheus Node Exporter. Scrape `http://<tailscale-ip>:9100/metrics` from the tailnet. Reboot manually to load a new kernel.
 - `--firewall` enables UFW, allows incoming traffic on `tailscale0`, denies other incoming connections (including LAN SSH), and allows outgoing traffic. These rules take precedence over existing UFW port exceptions.
 - `--control` installs dependencies, enables and starts `paros-control.service`, and prints the URL and token. Setup stores the token in `.env` (mode `0600`) and reuses it on subsequent runs. To rotate it, remove the `PAROS_CONTROL_TOKEN` line, rerun `./setup.sh --control`, and replace the token on the central server.
 
